@@ -90,28 +90,58 @@ window.addEventListener('DOMContentLoaded', () => {
 /* ========================================================
  * 1. WebSocket Signaling Connection
  * ======================================================== */
+let wsReconnectTimer = null;
+
 function initWebSocket() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${window.location.host}`;
 
-  ws = new WebSocket(wsUrl);
+  const socket = new WebSocket(wsUrl);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (ws !== socket) return;
     const dot = document.getElementById('serverStatusDot');
     if (dot) dot.className = 'status-indicator online';
     const text = document.getElementById('serverStatusText');
     if (text) text.textContent = 'Terhubung';
+
+    // Auto-resume voice room after background suspension / network blip (e.g. switching to Roblox)
+    if (voiceState.active && voiceState.roomId && voiceState.selfId && voiceState.reconnectToken) {
+      socket.send(JSON.stringify({
+        type: 'resume-voice-room',
+        roomId: voiceState.roomId,
+        peerId: voiceState.selfId,
+        reconnectToken: voiceState.reconnectToken,
+        muted: voiceState.muted,
+        deafened: voiceState.deafened
+      }));
+    }
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return;
     const dot = document.getElementById('serverStatusDot');
     if (dot) dot.className = 'status-indicator';
     const text = document.getElementById('serverStatusText');
-    if (text) text.textContent = 'Terputus';
-    setTimeout(initWebSocket, 2000);
+    if (text) text.textContent = voiceState.active ? 'Menyambung ulang...' : 'Terputus';
+    if (!wsReconnectTimer) {
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        initWebSocket();
+      }, 1500);
+    }
   };
 
-  ws.onmessage = async (event) => {
+  socket.onmessage = async (event) => {
     let data;
     try {
       data = JSON.parse(event.data);
@@ -183,6 +213,22 @@ function initWebSocket() {
 
       case 'voice-error':
         handleVoiceError(data);
+        break;
+
+      case 'voice-room-resumed':
+        handleVoiceRoomResumed(data);
+        break;
+
+      case 'voice-resume-failed':
+        handleVoiceResumeFailed(data);
+        break;
+
+      case 'voice-peer-connection':
+        handleVoicePeerConnection(data);
+        break;
+
+      case 'voice-pong':
+        voiceState.lastPongAt = Date.now();
         break;
 
       case 'voice-room-redirect':
@@ -2342,6 +2388,7 @@ const voiceState = {
   joining: false,
   roomId: null,
   selfId: null,
+  reconnectToken: null,
   selfName: '',
   micStream: null,
   micDeviceId: '',
@@ -2363,6 +2410,10 @@ const voiceState = {
   vadDetectors: new Map(),
   audioCtx: null,
   remoteLevelInterval: null,
+  keepaliveInterval: null,
+  lastPongAt: 0,
+  wakeLock: null,
+  lifecycleBound: false,
   autoplayUnlockBound: false,
   callStartedAt: null,
   timerInterval: null,
@@ -2686,6 +2737,7 @@ function upsertVoiceParticipant(raw, existingVolume = null) {
     name: raw.name || (prev ? prev.name : 'Peserta'),
     muted: typeof raw.muted === 'boolean' ? raw.muted : (prev ? prev.muted : false),
     deafened: typeof raw.deafened === 'boolean' ? raw.deafened : (prev ? prev.deafened : false),
+    reconnecting: typeof raw.reconnecting === 'boolean' ? raw.reconnecting : (prev ? !!prev.reconnecting : false),
     speaking: prev ? prev.speaking : false,
     connectionState: raw.id === voiceState.selfId ? 'connected' : (prev ? prev.connectionState : 'connecting'),
     rttMs: prev ? prev.rttMs : null,
@@ -2703,12 +2755,19 @@ function handleVoiceRoomJoined(data) {
   voiceState.active = true;
   voiceState.roomId = data.roomId;
   voiceState.selfId = data.selfId;
+  voiceState.reconnectToken = data.reconnectToken || null;
   voiceState.callStartedAt = Date.now();
   voiceState.unreadCount = 0;
   voiceState.chatOpen = false;
   voiceState.qrGeneratedForRoom = null;
   currentRole = 'voice';
   activeRoomId = data.roomId;
+
+  bindVoiceMicTrackEnded();
+  bindVoiceLifecycleHandlers();
+  setVoiceMediaSession(data.roomId);
+  requestVoiceWakeLock();
+  startVoiceKeepalive();
 
   voiceState.participants.clear();
   (data.participants || []).forEach(p => {
@@ -3893,6 +3952,9 @@ function renderVoiceGrid() {
 }
 
 function renderVoiceConnRowHtml(peer) {
+  if (peer.reconnecting) {
+    return `<span class="voice-conn-chip is-warn">Menyambung ulang...</span>`;
+  }
   const st = peer.connectionState || 'connecting';
   if (st === 'connected') {
     const label = typeof peer.rttMs === 'number' ? `Terhubung · ${peer.rttMs} ms` : 'Terhubung';
@@ -4007,14 +4069,19 @@ function startVoiceStatsMonitor() {
   }, 2500);
 }
 
-function leaveVoiceRoom() {
+function leaveVoiceRoom(skipServerNotify = false) {
   if (!voiceState.active && !voiceState.joining) return;
 
-  playVoiceChime('leave');
-
-  if (ws && ws.readyState === WebSocket.OPEN && voiceState.active) {
-    ws.send(JSON.stringify({ type: 'leave-voice-room' }));
+  if (!skipServerNotify) {
+    playVoiceChime('leave');
+    if (ws && ws.readyState === WebSocket.OPEN && voiceState.active) {
+      ws.send(JSON.stringify({ type: 'leave-voice-room' }));
+    }
   }
+
+  stopVoiceKeepalive();
+  clearVoiceMediaSession();
+  releaseVoiceWakeLock();
 
   if (voiceState.timerInterval) {
     clearInterval(voiceState.timerInterval);
@@ -4042,7 +4109,10 @@ function leaveVoiceRoom() {
   voiceState.participants.clear();
 
   if (voiceState.micStream) {
-    voiceState.micStream.getTracks().forEach(t => t.stop());
+    voiceState.micStream.getTracks().forEach(t => {
+      t.onended = null;
+      t.stop();
+    });
     voiceState.micStream = null;
   }
 
@@ -4050,6 +4120,7 @@ function leaveVoiceRoom() {
   voiceState.joining = false;
   voiceState.roomId = null;
   voiceState.selfId = null;
+  voiceState.reconnectToken = null;
   voiceState.hasMicPermission = false;
   voiceState.muted = false;
   voiceState.deafened = false;
@@ -4078,7 +4149,230 @@ function leaveVoiceRoom() {
   if (chatDrawer) chatDrawer.style.display = 'none';
 
   setVoiceJoinButtonsDisabled(false);
-  setVoiceStatusBanner('Anda telah keluar dari ruang suara.', 'idle');
+  if (!skipServerNotify) {
+    setVoiceStatusBanner('Anda telah keluar dari ruang suara.', 'idle');
+    showToast('Keluar dari ruang suara.');
+  }
   updateVoiceControlButtons();
-  showToast('Keluar dari ruang suara.');
+}
+
+function handleVoiceRoomResumed(data) {
+  if (!voiceState.active) return;
+  const serverIds = new Set();
+  (data.participants || []).forEach(p => {
+    serverIds.add(p.id);
+    upsertVoiceParticipant(p);
+  });
+
+  // Remove peers that actually left while this client was backgrounded
+  Array.from(voiceState.participants.keys()).forEach(peerId => {
+    if (peerId !== voiceState.selfId && !serverIds.has(peerId)) {
+      closeVoicePeer(peerId);
+      voiceState.participants.delete(peerId);
+    }
+  });
+
+  renderVoiceMemberList();
+  renderVoiceGrid();
+
+  // Reconnect peer connections that dropped during game/background freeze
+  voiceState.participants.forEach((_, peerId) => {
+    if (peerId === voiceState.selfId) return;
+    const pc = voiceState.peerConnections.get(peerId);
+    if (!pc || pc.connectionState === 'closed' || pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+      if (voiceState.selfId > peerId || !pc || pc.connectionState === 'closed') {
+        reconnectVoicePeer(peerId);
+      }
+    }
+  });
+
+  recoverVoiceAudioOnForeground();
+  showToast('Koneksi ruang suara dipulihkan.');
+}
+
+function handleVoiceResumeFailed(data) {
+  if (!voiceState.active) return;
+  leaveVoiceRoom(true);
+  setVoiceStatusBanner(data.message || 'Sesi ruang suara sudah berakhir. Silakan gabung kembali.', 'error');
+  showToast(data.message || 'Sesi ruang suara sudah berakhir.', 'error');
+}
+
+function handleVoicePeerConnection(data) {
+  if (!voiceState.active || !data.peerId) return;
+  const peer = voiceState.participants.get(data.peerId);
+  if (!peer) return;
+  peer.reconnecting = !!data.reconnecting;
+  updateVoicePeerDomState(data.peerId);
+}
+
+function startVoiceKeepalive() {
+  stopVoiceKeepalive();
+  voiceState.lastPongAt = Date.now();
+  voiceState.keepaliveInterval = setInterval(() => {
+    if (!voiceState.active) return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      initWebSocket();
+      return;
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      // Detect silent half-open TCP socket after mobile OS sleep / game switch
+      if (Date.now() - voiceState.lastPongAt > 30000) {
+        try { ws.close(); } catch (e) {}
+        return;
+      }
+      ws.send(JSON.stringify({ type: 'voice-ping', ts: Date.now() }));
+    }
+  }, 12000);
+}
+
+function stopVoiceKeepalive() {
+  if (voiceState.keepaliveInterval) {
+    clearInterval(voiceState.keepaliveInterval);
+    voiceState.keepaliveInterval = null;
+  }
+}
+
+function setVoiceMediaSession(roomId) {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: 'Ruang Suara · ' + roomId,
+      artist: 'ScreenCast',
+      album: 'Panggilan Suara Aktif'
+    });
+    navigator.mediaSession.playbackState = 'playing';
+  } catch (e) {}
+}
+
+function clearVoiceMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = null;
+    navigator.mediaSession.playbackState = 'none';
+  } catch (e) {}
+}
+
+async function requestVoiceWakeLock() {
+  if (!('wakeLock' in navigator) || !voiceState.active) return;
+  if (document.visibilityState !== 'visible') return;
+  try {
+    if (voiceState.wakeLock) return;
+    voiceState.wakeLock = await navigator.wakeLock.request('screen');
+    voiceState.wakeLock.addEventListener('release', () => {
+      voiceState.wakeLock = null;
+    });
+  } catch (e) {}
+}
+
+function releaseVoiceWakeLock() {
+  if (!voiceState.wakeLock) return;
+  try {
+    voiceState.wakeLock.release().catch(() => {});
+  } catch (e) {}
+  voiceState.wakeLock = null;
+}
+
+function bindVoiceMicTrackEnded() {
+  if (!voiceState.micStream) return;
+  voiceState.micStream.getAudioTracks().forEach(track => {
+    track.onended = () => {
+      if (!voiceState.active) return;
+      voiceState.hasMicPermission = false;
+      const listenerBanner = document.getElementById('voiceListenerBanner');
+      if (listenerBanner) listenerBanner.style.display = 'flex';
+      syncSelfParticipantRecord();
+      updateVoiceControlButtons();
+      if (document.visibilityState === 'visible') {
+        reacquireVoiceMicSilently();
+      }
+    };
+  });
+}
+
+async function reacquireVoiceMicSilently() {
+  if (!voiceState.active) return;
+  const stream = await requestVoiceMicStream(voiceState.micDeviceId);
+  if (!stream) return;
+  const newTrack = stream.getAudioTracks()[0];
+  if (!newTrack) return;
+
+  if (voiceState.micStream) {
+    voiceState.micStream.getTracks().forEach(t => {
+      t.onended = null;
+      t.stop();
+    });
+  }
+  voiceState.micStream = stream;
+  voiceState.hasMicPermission = true;
+  bindVoiceMicTrackEnded();
+  applyLocalMicTrackState();
+
+  for (const [peerId, pc] of voiceState.peerConnections.entries()) {
+    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
+    if (sender) {
+      try { await sender.replaceTrack(newTrack); } catch (e) {}
+    } else {
+      const t = (pc.getTransceivers ? pc.getTransceivers() : []).find(tr => tr.receiver && tr.receiver.track && tr.receiver.track.kind === 'audio');
+      if (t) {
+        try {
+          t.direction = 'sendrecv';
+          await t.sender.replaceTrack(newTrack);
+          await createAndSendVoiceOffer(peerId, pc, false);
+        } catch (e) {}
+      }
+    }
+  }
+
+  const listenerBanner = document.getElementById('voiceListenerBanner');
+  if (listenerBanner) listenerBanner.style.display = 'none';
+  startVoiceVad('self', stream, voiceState.selfId);
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+}
+
+function recoverVoiceAudioOnForeground() {
+  if (!voiceState.active) return;
+  getSharedVoiceAudioCtx();
+  unlockVoiceAudioPlayback();
+  requestVoiceWakeLock();
+
+  if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+    initWebSocket();
+  }
+
+  const curTrack = voiceState.micStream ? voiceState.micStream.getAudioTracks()[0] : null;
+  if (curTrack && curTrack.readyState === 'ended') {
+    reacquireVoiceMicSilently();
+  }
+
+  voiceState.peerConnections.forEach((pc, peerId) => {
+    if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+      if (voiceState.selfId > peerId) {
+        reconnectVoicePeer(peerId);
+      }
+    }
+  });
+}
+
+function bindVoiceLifecycleHandlers() {
+  if (voiceState.lifecycleBound) return;
+  voiceState.lifecycleBound = true;
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && voiceState.active) {
+      recoverVoiceAudioOnForeground();
+    }
+  });
+
+  window.addEventListener('pageshow', () => {
+    if (voiceState.active) {
+      recoverVoiceAudioOnForeground();
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (voiceState.active) {
+      recoverVoiceAudioOnForeground();
+    }
+  });
 }

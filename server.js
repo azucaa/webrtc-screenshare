@@ -2,6 +2,7 @@ const express = require('express');
 const http = require('http');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const app = express();
@@ -9,6 +10,7 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 const PORT = process.env.PORT || 3000;
+const VOICE_RECONNECT_GRACE_MS = 45000;
 
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders: (res) => {
@@ -91,10 +93,34 @@ function serializeVoiceParticipants(room) {
       name: info.name,
       muted: !!info.muted,
       deafened: !!info.deafened,
+      reconnecting: !!info.reconnecting,
       joinedAt: info.joinedAt
     });
   });
   return list;
+}
+
+function finalizeVoicePeerRemoval(roomId, peerId) {
+  const room = rooms.get(roomId);
+  if (!room || room.mode !== 'voice') return;
+  const info = room.participants.get(peerId);
+  if (!info) return;
+  if (info.graceTimer) {
+    clearTimeout(info.graceTimer);
+    info.graceTimer = null;
+  }
+  room.participants.delete(peerId);
+  console.log(`[Voice Left] ${peerId} left ${roomId}. Remaining: ${room.participants.size}`);
+  if (room.participants.size === 0) {
+    rooms.delete(roomId);
+    console.log(`[Voice Room Closed] Empty room ${roomId} deleted.`);
+  } else {
+    broadcastVoice(room, {
+      type: 'voice-peer-left',
+      peerId,
+      participants: serializeVoiceParticipants(room)
+    });
+  }
 }
 
 function sendJson(ws, payload) {
@@ -119,7 +145,7 @@ wss.on('connection', (ws) => {
   let viewerId = null;
   let voicePeerId = null;
 
-  function leaveCurrentRoom() {
+  function leaveCurrentRoom(isExplicitLeave = false) {
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     const oldRoomId = currentRoomId;
@@ -153,17 +179,28 @@ wss.on('connection', (ws) => {
       });
     } else if (oldRole === 'voice' && oldVoicePeerId) {
       if (room.mode === 'voice') {
-        room.participants.delete(oldVoicePeerId);
-        console.log(`[Voice Left] ${oldVoicePeerId} left ${oldRoomId}. Remaining: ${room.participants.size}`);
-        if (room.participants.size === 0) {
-          rooms.delete(oldRoomId);
-          console.log(`[Voice Room Closed] Empty room ${oldRoomId} deleted.`);
+        const info = room.participants.get(oldVoicePeerId);
+        if (!info) return;
+        // Ignore late close events from a superseded socket after client already resumed
+        if (info.ws && info.ws !== ws) return;
+
+        if (isExplicitLeave) {
+          finalizeVoicePeerRemoval(oldRoomId, oldVoicePeerId);
         } else {
+          // Keep slot alive during background app switches (e.g. mobile game / Roblox)
+          info.ws = null;
+          info.reconnecting = true;
+          if (info.graceTimer) clearTimeout(info.graceTimer);
+          info.graceTimer = setTimeout(() => {
+            finalizeVoicePeerRemoval(oldRoomId, oldVoicePeerId);
+          }, VOICE_RECONNECT_GRACE_MS);
+
+          console.log(`[Voice Grace] ${oldVoicePeerId} socket dropped in ${oldRoomId}, holding slot for ${VOICE_RECONNECT_GRACE_MS / 1000}s`);
           broadcastVoice(room, {
-            type: 'voice-peer-left',
+            type: 'voice-peer-connection',
             peerId: oldVoicePeerId,
-            participants: serializeVoiceParticipants(room)
-          });
+            reconnecting: true
+          }, oldVoicePeerId);
         }
       }
     }
@@ -251,9 +288,10 @@ wss.on('connection', (ws) => {
       }
 
       case 'create-voice-room': {
-        leaveCurrentRoom();
+        leaveCurrentRoom(true);
         const newRoomId = generateUniqueRoomId();
         const peerId = 'p_' + Math.random().toString(36).substring(2, 9);
+        const reconnectToken = crypto.randomBytes(16).toString('hex');
         const name = sanitizeDisplayName(data.name, peerId);
         const joinedAt = Date.now();
         const room = {
@@ -266,6 +304,9 @@ wss.on('connection', (ws) => {
           name,
           muted: !!data.muted,
           deafened: !!data.deafened,
+          reconnecting: false,
+          graceTimer: null,
+          reconnectToken,
           joinedAt
         });
         rooms.set(newRoomId, room);
@@ -278,6 +319,7 @@ wss.on('connection', (ws) => {
           type: 'voice-room-joined',
           roomId: newRoomId,
           selfId: peerId,
+          reconnectToken,
           participants: serializeVoiceParticipants(room)
         });
         console.log(`[Voice Room Created] Room ID: ${newRoomId} by ${name} (${peerId})`);
@@ -302,8 +344,9 @@ wss.on('connection', (ws) => {
           return;
         }
 
-        leaveCurrentRoom();
+        leaveCurrentRoom(true);
         const peerId = 'p_' + Math.random().toString(36).substring(2, 9);
+        const reconnectToken = crypto.randomBytes(16).toString('hex');
         const name = sanitizeDisplayName(data.name, peerId);
         const joinedAt = Date.now();
         const peerRecord = {
@@ -311,6 +354,9 @@ wss.on('connection', (ws) => {
           name,
           muted: !!data.muted,
           deafened: !!data.deafened,
+          reconnecting: false,
+          graceTimer: null,
+          reconnectToken,
           joinedAt
         };
         targetRoom.participants.set(peerId, peerRecord);
@@ -325,6 +371,7 @@ wss.on('connection', (ws) => {
           type: 'voice-room-joined',
           roomId: normalizedId,
           selfId: peerId,
+          reconnectToken,
           participants
         });
 
@@ -335,12 +382,70 @@ wss.on('connection', (ws) => {
             name: peerRecord.name,
             muted: peerRecord.muted,
             deafened: peerRecord.deafened,
+            reconnecting: false,
             joinedAt: peerRecord.joinedAt
           },
           participants
         }, peerId);
 
         console.log(`[Voice Joined] ${name} (${peerId}) joined ${normalizedId}. Total: ${targetRoom.participants.size}`);
+        break;
+      }
+
+      case 'resume-voice-room': {
+        const normalizedId = typeof roomId === 'string' ? roomId.trim().toUpperCase() : '';
+        const targetRoom = rooms.get(normalizedId);
+        if (!targetRoom || targetRoom.mode !== 'voice') {
+          sendJson(ws, {
+            type: 'voice-resume-failed',
+            message: 'Sesi ruang suara sudah berakhir.'
+          });
+          return;
+        }
+        const info = targetRoom.participants.get(data.peerId);
+        if (!info || !data.reconnectToken || info.reconnectToken !== data.reconnectToken) {
+          sendJson(ws, {
+            type: 'voice-resume-failed',
+            message: 'Sesi ruang suara tidak dapat dipulihkan. Silakan gabung kembali.'
+          });
+          return;
+        }
+
+        if (info.graceTimer) {
+          clearTimeout(info.graceTimer);
+          info.graceTimer = null;
+        }
+        info.ws = ws;
+        info.reconnecting = false;
+        if (typeof data.muted === 'boolean') info.muted = data.muted;
+        if (typeof data.deafened === 'boolean') info.deafened = data.deafened;
+
+        userRole = 'voice';
+        currentRoomId = normalizedId;
+        voicePeerId = data.peerId;
+
+        sendJson(ws, {
+          type: 'voice-room-resumed',
+          roomId: normalizedId,
+          selfId: data.peerId,
+          participants: serializeVoiceParticipants(targetRoom)
+        });
+
+        broadcastVoice(targetRoom, {
+          type: 'voice-peer-connection',
+          peerId: data.peerId,
+          reconnecting: false
+        }, data.peerId);
+
+        console.log(`[Voice Resumed] ${info.name} (${data.peerId}) resumed ${normalizedId}`);
+        break;
+      }
+
+      case 'voice-ping': {
+        sendJson(ws, {
+          type: 'voice-pong',
+          ts: data.ts || Date.now()
+        });
         break;
       }
 
@@ -401,7 +506,7 @@ wss.on('connection', (ws) => {
 
       case 'leave-voice-room': {
         if (userRole === 'voice') {
-          leaveCurrentRoom();
+          leaveCurrentRoom(true);
         }
         break;
       }
