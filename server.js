@@ -24,7 +24,9 @@ app.get('/api/info', (req, res) => {
   });
 });
 
-// Room state: roomId -> { hostWs, viewers: Map<viewerId, viewerWs> }
+// Room state:
+//   Screen room: roomId -> { mode: 'screen', hostWs, viewers: Map<viewerId, viewerWs>, createdAt }
+//   Voice room : roomId -> { mode: 'voice', participants: Map<peerId, { ws, name, muted, deafened, joinedAt }>, createdAt }
 const rooms = new Map();
 
 function generateRoomId() {
@@ -36,10 +38,107 @@ function generateRoomId() {
   return id;
 }
 
+function generateUniqueRoomId() {
+  let id = generateRoomId();
+  while (rooms.has(id)) {
+    id = generateRoomId();
+  }
+  return id;
+}
+
+function sanitizeDisplayName(rawName, peerId) {
+  if (typeof rawName !== 'string') {
+    return `Peserta ${peerId.slice(-4).toUpperCase()}`;
+  }
+  const cleaned = rawName.replace(/\s+/g, ' ').trim().slice(0, 24);
+  return cleaned || `Peserta ${peerId.slice(-4).toUpperCase()}`;
+}
+
+function serializeVoiceParticipants(room) {
+  const list = [];
+  room.participants.forEach((info, id) => {
+    list.push({
+      id,
+      name: info.name,
+      muted: !!info.muted,
+      deafened: !!info.deafened,
+      joinedAt: info.joinedAt
+    });
+  });
+  return list;
+}
+
+function sendJson(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function broadcastVoice(room, payload, excludePeerId = null) {
+  const encoded = JSON.stringify(payload);
+  room.participants.forEach((info, id) => {
+    if (excludePeerId && id === excludePeerId) return;
+    if (info.ws && info.ws.readyState === WebSocket.OPEN) {
+      info.ws.send(encoded);
+    }
+  });
+}
+
 wss.on('connection', (ws) => {
   let userRole = null;
   let currentRoomId = null;
   let viewerId = null;
+  let voicePeerId = null;
+
+  function leaveCurrentRoom() {
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    const oldRoomId = currentRoomId;
+    const oldRole = userRole;
+    const oldViewerId = viewerId;
+    const oldVoicePeerId = voicePeerId;
+
+    userRole = null;
+    currentRoomId = null;
+    viewerId = null;
+    voicePeerId = null;
+
+    if (!room) return;
+
+    if (oldRole === 'host') {
+      console.log(`[Host Left] Closing room ${oldRoomId}`);
+      room.viewers.forEach((vWs) => {
+        sendJson(vWs, {
+          type: 'host-disconnected',
+          message: 'Host telah menghentikan screen sharing.'
+        });
+      });
+      rooms.delete(oldRoomId);
+    } else if (oldRole === 'viewer' && oldViewerId) {
+      room.viewers.delete(oldViewerId);
+      console.log(`[Viewer Left] ${oldViewerId} left ${oldRoomId}. Remaining: ${room.viewers.size}`);
+      sendJson(room.hostWs, {
+        type: 'viewer-left',
+        viewerId: oldViewerId,
+        totalViewers: room.viewers.size
+      });
+    } else if (oldRole === 'voice' && oldVoicePeerId) {
+      if (room.mode === 'voice') {
+        room.participants.delete(oldVoicePeerId);
+        console.log(`[Voice Left] ${oldVoicePeerId} left ${oldRoomId}. Remaining: ${room.participants.size}`);
+        if (room.participants.size === 0) {
+          rooms.delete(oldRoomId);
+          console.log(`[Voice Room Closed] Empty room ${oldRoomId} deleted.`);
+        } else {
+          broadcastVoice(room, {
+            type: 'voice-peer-left',
+            peerId: oldVoicePeerId,
+            participants: serializeVoiceParticipants(room)
+          });
+        }
+      }
+    }
+  }
 
   ws.on('message', (message) => {
     let data;
@@ -53,101 +152,267 @@ wss.on('connection', (ws) => {
 
     switch (type) {
       case 'create-room': {
-        const newRoomId = generateRoomId();
+        leaveCurrentRoom();
+        const newRoomId = generateUniqueRoomId();
         userRole = 'host';
         currentRoomId = newRoomId;
 
         rooms.set(newRoomId, {
+          mode: 'screen',
           hostWs: ws,
           viewers: new Map(),
           createdAt: Date.now()
         });
 
-        ws.send(JSON.stringify({
+        sendJson(ws, {
           type: 'room-created',
           roomId: newRoomId
-        }));
+        });
         console.log(`[Room Created] Room ID: ${newRoomId}`);
         break;
       }
 
       case 'join-room': {
-        const targetRoom = rooms.get(roomId);
-        if (!targetRoom || !targetRoom.hostWs || targetRoom.hostWs.readyState !== WebSocket.OPEN) {
-          ws.send(JSON.stringify({
+        const normalizedId = typeof roomId === 'string' ? roomId.trim().toUpperCase() : '';
+        const targetRoom = rooms.get(normalizedId);
+        if (!targetRoom) {
+          sendJson(ws, {
             type: 'error',
             message: 'Room tidak ditemukan atau Host sudah tidak aktif.'
-          }));
+          });
+          return;
+        }
+        if (targetRoom.mode === 'voice') {
+          sendJson(ws, {
+            type: 'voice-room-redirect',
+            roomId: normalizedId,
+            message: 'Kode ini adalah Ruang Suara. Mengalihkan ke tab Ruang Suara.'
+          });
+          return;
+        }
+        if (!targetRoom.hostWs || targetRoom.hostWs.readyState !== WebSocket.OPEN) {
+          sendJson(ws, {
+            type: 'error',
+            message: 'Room tidak ditemukan atau Host sudah tidak aktif.'
+          });
           return;
         }
 
+        leaveCurrentRoom();
         userRole = 'viewer';
-        currentRoomId = roomId;
+        currentRoomId = normalizedId;
         viewerId = 'v_' + Math.random().toString(36).substring(2, 9);
 
         targetRoom.viewers.set(viewerId, ws);
 
-        ws.send(JSON.stringify({
+        sendJson(ws, {
           type: 'joined-room',
-          roomId,
+          roomId: normalizedId,
           viewerId
-        }));
+        });
 
-        // Notify Host that a new viewer joined so Host initiates WebRTC Offer
-        targetRoom.hostWs.send(JSON.stringify({
+        sendJson(targetRoom.hostWs, {
           type: 'viewer-joined',
           viewerId,
           totalViewers: targetRoom.viewers.size
-        }));
+        });
 
-        console.log(`[Viewer Joined] ${viewerId} joined ${roomId}. Total: ${targetRoom.viewers.size}`);
+        console.log(`[Viewer Joined] ${viewerId} joined ${normalizedId}. Total: ${targetRoom.viewers.size}`);
+        break;
+      }
+
+      case 'create-voice-room': {
+        leaveCurrentRoom();
+        const newRoomId = generateUniqueRoomId();
+        const peerId = 'p_' + Math.random().toString(36).substring(2, 9);
+        const name = sanitizeDisplayName(data.name, peerId);
+        const joinedAt = Date.now();
+        const room = {
+          mode: 'voice',
+          participants: new Map(),
+          createdAt: joinedAt
+        };
+        room.participants.set(peerId, {
+          ws,
+          name,
+          muted: !!data.muted,
+          deafened: !!data.deafened,
+          joinedAt
+        });
+        rooms.set(newRoomId, room);
+
+        userRole = 'voice';
+        currentRoomId = newRoomId;
+        voicePeerId = peerId;
+
+        sendJson(ws, {
+          type: 'voice-room-joined',
+          roomId: newRoomId,
+          selfId: peerId,
+          participants: serializeVoiceParticipants(room)
+        });
+        console.log(`[Voice Room Created] Room ID: ${newRoomId} by ${name} (${peerId})`);
+        break;
+      }
+
+      case 'join-voice-room': {
+        const normalizedId = typeof roomId === 'string' ? roomId.trim().toUpperCase() : '';
+        const targetRoom = rooms.get(normalizedId);
+        if (!targetRoom) {
+          sendJson(ws, {
+            type: 'voice-error',
+            message: 'Ruang suara tidak ditemukan atau sudah berakhir.'
+          });
+          return;
+        }
+        if (targetRoom.mode !== 'voice') {
+          sendJson(ws, {
+            type: 'voice-error',
+            message: 'Kode tersebut adalah ruang siaran layar. Buka tab Tonton Layar.'
+          });
+          return;
+        }
+
+        leaveCurrentRoom();
+        const peerId = 'p_' + Math.random().toString(36).substring(2, 9);
+        const name = sanitizeDisplayName(data.name, peerId);
+        const joinedAt = Date.now();
+        const peerRecord = {
+          ws,
+          name,
+          muted: !!data.muted,
+          deafened: !!data.deafened,
+          joinedAt
+        };
+        targetRoom.participants.set(peerId, peerRecord);
+
+        userRole = 'voice';
+        currentRoomId = normalizedId;
+        voicePeerId = peerId;
+
+        const participants = serializeVoiceParticipants(targetRoom);
+
+        sendJson(ws, {
+          type: 'voice-room-joined',
+          roomId: normalizedId,
+          selfId: peerId,
+          participants
+        });
+
+        broadcastVoice(targetRoom, {
+          type: 'voice-peer-joined',
+          peer: {
+            id: peerId,
+            name: peerRecord.name,
+            muted: peerRecord.muted,
+            deafened: peerRecord.deafened,
+            joinedAt: peerRecord.joinedAt
+          },
+          participants
+        }, peerId);
+
+        console.log(`[Voice Joined] ${name} (${peerId}) joined ${normalizedId}. Total: ${targetRoom.participants.size}`);
+        break;
+      }
+
+      case 'voice-signal': {
+        if (userRole !== 'voice' || !currentRoomId || !voicePeerId) return;
+        const targetRoom = rooms.get(currentRoomId);
+        if (!targetRoom || targetRoom.mode !== 'voice') return;
+        const targetPeer = targetRoom.participants.get(data.targetPeerId);
+        if (targetPeer) {
+          sendJson(targetPeer.ws, {
+            type: 'voice-signal',
+            fromPeerId: voicePeerId,
+            signal: data.signal
+          });
+        }
+        break;
+      }
+
+      case 'voice-state': {
+        if (userRole !== 'voice' || !currentRoomId || !voicePeerId) return;
+        const targetRoom = rooms.get(currentRoomId);
+        if (!targetRoom || targetRoom.mode !== 'voice') return;
+        const selfRecord = targetRoom.participants.get(voicePeerId);
+        if (!selfRecord) return;
+
+        if (typeof data.muted === 'boolean') selfRecord.muted = data.muted;
+        if (typeof data.deafened === 'boolean') selfRecord.deafened = data.deafened;
+
+        broadcastVoice(targetRoom, {
+          type: 'voice-peer-state',
+          peerId: voicePeerId,
+          muted: selfRecord.muted,
+          deafened: selfRecord.deafened,
+          speaking: typeof data.speaking === 'boolean' ? data.speaking : undefined
+        }, voicePeerId);
+        break;
+      }
+
+      case 'voice-chat': {
+        if (userRole !== 'voice' || !currentRoomId || !voicePeerId) return;
+        const targetRoom = rooms.get(currentRoomId);
+        if (!targetRoom || targetRoom.mode !== 'voice') return;
+        const selfRecord = targetRoom.participants.get(voicePeerId);
+        if (!selfRecord) return;
+
+        const text = typeof data.text === 'string' ? data.text.trim().slice(0, 500) : '';
+        if (!text) return;
+
+        broadcastVoice(targetRoom, {
+          type: 'voice-chat-message',
+          senderId: voicePeerId,
+          senderName: selfRecord.name,
+          text,
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+        break;
+      }
+
+      case 'leave-voice-room': {
+        if (userRole === 'voice') {
+          leaveCurrentRoom();
+        }
         break;
       }
 
       case 'signal': {
-        // Forward WebRTC signals (offer, answer, ice-candidate)
         const targetRoom = rooms.get(currentRoomId);
-        if (!targetRoom) return;
+        if (!targetRoom || targetRoom.mode === 'voice') return;
 
         if (userRole === 'host') {
-          // Host sends offer or candidate to a specific viewer
           const targetViewerWs = targetRoom.viewers.get(data.targetViewerId);
-          if (targetViewerWs && targetViewerWs.readyState === WebSocket.OPEN) {
-            targetViewerWs.send(JSON.stringify({
-              type: 'signal',
-              signal: data.signal,
-              from: 'host'
-            }));
-          }
+          sendJson(targetViewerWs, {
+            type: 'signal',
+            signal: data.signal,
+            from: 'host'
+          });
         } else if (userRole === 'viewer') {
-          // Viewer sends answer or candidate back to host
-          if (targetRoom.hostWs && targetRoom.hostWs.readyState === WebSocket.OPEN) {
-            targetRoom.hostWs.send(JSON.stringify({
-              type: 'signal',
-              signal: data.signal,
-              fromViewerId: viewerId
-            }));
-          }
+          sendJson(targetRoom.hostWs, {
+            type: 'signal',
+            signal: data.signal,
+            fromViewerId: viewerId
+          });
         }
         break;
       }
 
       case 'control-event': {
-        // Ready for future remote control extension (mouse click, scroll, keydown)
         const targetRoom = rooms.get(currentRoomId);
-        if (targetRoom && targetRoom.hostWs && targetRoom.hostWs.readyState === WebSocket.OPEN) {
-          targetRoom.hostWs.send(JSON.stringify({
+        if (targetRoom && targetRoom.mode !== 'voice') {
+          sendJson(targetRoom.hostWs, {
             type: 'control-event',
             fromViewerId: viewerId,
             event: data.event
-          }));
+          });
         }
         break;
       }
 
       case 'facecam-status': {
         const targetRoom = rooms.get(currentRoomId);
-        if (!targetRoom) return;
+        if (!targetRoom || targetRoom.mode === 'voice') return;
         const payload = JSON.stringify({
           type: 'facecam-status',
           from: userRole,
@@ -174,7 +439,7 @@ wss.on('connection', (ws) => {
 
       case 'chat-message': {
         const targetRoom = rooms.get(currentRoomId);
-        if (!targetRoom) return;
+        if (!targetRoom || targetRoom.mode === 'voice') return;
         const chatPayload = JSON.stringify({
           type: 'chat-message',
           sender: userRole === 'host' ? 'Host (PC)' : `Viewer (${viewerId.slice(-4)})`,
@@ -182,8 +447,9 @@ wss.on('connection', (ws) => {
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         });
 
-        // Broadcast to host and all viewers in room
-        if (targetRoom.hostWs.readyState === WebSocket.OPEN) targetRoom.hostWs.send(chatPayload);
+        if (targetRoom.hostWs && targetRoom.hostWs.readyState === WebSocket.OPEN) {
+          targetRoom.hostWs.send(chatPayload);
+        }
         targetRoom.viewers.forEach((vWs) => {
           if (vWs.readyState === WebSocket.OPEN) vWs.send(chatPayload);
         });
@@ -193,33 +459,7 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    if (!currentRoomId) return;
-    const room = rooms.get(currentRoomId);
-    if (!room) return;
-
-    if (userRole === 'host') {
-      console.log(`[Host Left] Closing room ${currentRoomId}`);
-      // Notify all viewers
-      room.viewers.forEach((vWs) => {
-        if (vWs.readyState === WebSocket.OPEN) {
-          vWs.send(JSON.stringify({
-            type: 'host-disconnected',
-            message: 'Host telah menghentikan screen sharing.'
-          }));
-        }
-      });
-      rooms.delete(currentRoomId);
-    } else if (userRole === 'viewer' && viewerId) {
-      room.viewers.delete(viewerId);
-      console.log(`[Viewer Left] ${viewerId} left ${currentRoomId}. Remaining: ${room.viewers.size}`);
-      if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-        room.hostWs.send(JSON.stringify({
-          type: 'viewer-left',
-          viewerId,
-          totalViewers: room.viewers.size
-        }));
-      }
-    }
+    leaveCurrentRoom();
   });
 });
 

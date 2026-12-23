@@ -46,7 +46,19 @@ window.addEventListener('DOMContentLoaded', () => {
 
   const urlParams = new URLSearchParams(window.location.search);
   const roomParam = urlParams.get('room');
-  if (roomParam) {
+  const voiceParam = urlParams.get('voice');
+
+  initVoiceInputs();
+
+  if (voiceParam) {
+    switchTab('voice');
+    const voiceInput = document.getElementById('voiceRoomCodeInput');
+    if (voiceInput) {
+      voiceInput.value = voiceParam.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    }
+    setVoiceStatusBanner('Kode ruang suara ' + (voiceInput ? voiceInput.value : '') + ' siap. Klik Gabung untuk masuk.', 'idle');
+    updateOtpSlots();
+  } else if (roomParam) {
     switchTab('viewer');
     const input = document.getElementById('inputRoomCode');
     if (input) {
@@ -126,6 +138,46 @@ function initWebSocket() {
 
       case 'facecam-status':
         handleFacecamStatus(data);
+        break;
+
+      // VOICE ROOM (Audio-only Discord-style mode)
+      case 'voice-room-joined':
+        handleVoiceRoomJoined(data);
+        break;
+
+      case 'voice-peer-joined':
+        handleVoicePeerJoined(data);
+        break;
+
+      case 'voice-peer-left':
+        handleVoicePeerLeft(data);
+        break;
+
+      case 'voice-signal':
+        handleVoiceSignal(data);
+        break;
+
+      case 'voice-peer-state':
+        handleVoicePeerState(data);
+        break;
+
+      case 'voice-chat-message':
+        handleVoiceChatMessage(data);
+        break;
+
+      case 'voice-error':
+        handleVoiceError(data);
+        break;
+
+      case 'voice-room-redirect':
+        switchTab('voice');
+        {
+          const vInput = document.getElementById('voiceRoomCodeInput');
+          if (vInput) vInput.value = data.roomId || '';
+        }
+        setVoiceStatusBanner(data.message || 'Kode ini adalah Ruang Suara. Klik Gabung untuk masuk.', 'idle');
+        setRoomStatusBanner('Kode tersebut adalah Ruang Suara. Dialihkan ke tab Ruang Suara.', 'idle');
+        showToast(data.message || 'Dialihkan ke Ruang Suara.');
         break;
 
       case 'error':
@@ -963,22 +1015,32 @@ function copyShareLink() {
 function switchTab(mode) {
   document.body.classList.remove('is-watching');
   const isHost = mode === 'host';
+  const isVoice = mode === 'voice';
+  const isViewer = !isHost && !isVoice;
+
   const hostBtn = document.getElementById('tabHostBtn');
   const viewerBtn = document.getElementById('tabViewerBtn');
-  
+  const voiceBtn = document.getElementById('tabVoiceBtn');
+
   if (hostBtn) {
     hostBtn.className = isHost ? 'segment-btn active' : 'segment-btn';
     hostBtn.setAttribute('aria-selected', isHost ? 'true' : 'false');
   }
   if (viewerBtn) {
-    viewerBtn.className = !isHost ? 'segment-btn active' : 'segment-btn';
-    viewerBtn.setAttribute('aria-selected', !isHost ? 'true' : 'false');
+    viewerBtn.className = isViewer ? 'segment-btn active' : 'segment-btn';
+    viewerBtn.setAttribute('aria-selected', isViewer ? 'true' : 'false');
+  }
+  if (voiceBtn) {
+    voiceBtn.className = isVoice ? 'segment-btn active' : 'segment-btn';
+    voiceBtn.setAttribute('aria-selected', isVoice ? 'true' : 'false');
   }
 
   const hostSec = document.getElementById('hostSection');
   const viewerSec = document.getElementById('viewerSection');
+  const voiceSec = document.getElementById('voiceSection');
   if (hostSec) hostSec.style.display = isHost ? 'block' : 'none';
-  if (viewerSec) viewerSec.style.display = !isHost ? 'block' : 'none';
+  if (viewerSec) viewerSec.style.display = isViewer ? 'block' : 'none';
+  if (voiceSec) voiceSec.style.display = isVoice ? 'block' : 'none';
 }
 
 function showToast(text, type = 'info') {
@@ -1519,12 +1581,50 @@ function stopAllVoiceActivityDetection() {
 function initKeyboardShortcuts() {
   window.addEventListener('keydown', (e) => {
     const activeEl = document.activeElement;
-    if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)) {
+    const isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT' || activeEl.isContentEditable);
+
+    if (e.key === 'Escape') {
+      const settingsPop = document.getElementById('voiceSettingsPopover');
+      if (settingsPop && settingsPop.style.display !== 'none') {
+        toggleVoiceSettings(false);
+        return;
+      }
+      const voiceChat = document.getElementById('voiceChatDrawer');
+      if (voiceChat && voiceChat.style.display !== 'none') {
+        toggleVoiceChatDrawer(false);
+        return;
+      }
+      const pbModal = document.getElementById('photoboothModal');
+      if (pbModal && pbModal.style.display !== 'none') {
+        closePhotoboothModal();
+        return;
+      }
       return;
     }
+
+    if (isTyping) return;
     if (e.ctrlKey || e.altKey || e.metaKey) return;
 
     const key = e.key.toLowerCase();
+
+    // Voice room dedicated shortcuts (Discord-style)
+    if (currentRole === 'voice' && voiceState.active) {
+      if (e.code === 'Space' && voiceState.pushToTalk) {
+        if (activeEl && (activeEl.tagName === 'BUTTON' || activeEl.tagName === 'A')) return;
+        e.preventDefault();
+        if (!e.repeat) handleVoicePttDown();
+        return;
+      }
+      if (key === 'd') {
+        e.preventDefault();
+        toggleVoiceMute();
+      } else if (key === 'm') {
+        e.preventDefault();
+        toggleVoiceDeafen();
+      }
+      return;
+    }
+
     if (key === 'f') {
       e.preventDefault();
       toggleFullscreen();
@@ -1540,6 +1640,18 @@ function initKeyboardShortcuts() {
     } else if (key === 'p') {
       e.preventDefault();
       triggerPhotobooth();
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (currentRole === 'voice' && voiceState.active && voiceState.pushToTalk && e.code === 'Space') {
+      handleVoicePttUp();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    if (currentRole === 'voice' && voiceState.active && voiceState.pushToTalk && voiceState.pttHolding) {
+      handleVoicePttUp();
     }
   });
 }
@@ -2192,4 +2304,1540 @@ async function sharePhotoboothPhoto() {
       copyPhotoboothPhoto();
     }
   }
+}
+
+/* ========================================================
+ * 10. Discord-Style Audio-Only Voice Room Engine (v5.1)
+ * ======================================================== */
+const VOICE_AVATAR_PALETTE = ['#1e3a5f', '#1b4332', '#2d3748', '#164e63'];
+
+const VOICE_ICONS = {
+  micOn: `<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line>`,
+  micOff: `<line x1="1" y1="1" x2="23" y2="23"></line><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line>`,
+  headphonesOn: `<path d="M3 18v-6a9 9 0 0 1 18 0v6"></path><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path>`,
+  headphonesOff: `<line x1="1" y1="1" x2="23" y2="23"></line><path d="M3 18v-6a9 9 0 0 1 13.38-7.86"></path><path d="M20.49 9A9 9 0 0 1 21 12v6"></path><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path>`,
+  volHigh: `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>`,
+  volMute: `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line>`
+};
+
+const voiceState = {
+  active: false,
+  joining: false,
+  roomId: null,
+  selfId: null,
+  selfName: '',
+  micStream: null,
+  micDeviceId: '',
+  hasMicPermission: false,
+  muted: false,
+  deafened: false,
+  preDeafenMuted: false,
+  pushToTalk: false,
+  pttHolding: false,
+  masterVolume: 1,
+  speaking: false,
+  participants: new Map(),
+  peerConnections: new Map(),
+  pendingCandidates: new Map(),
+  audioElements: new Map(),
+  vadDetectors: new Map(),
+  audioCtx: null,
+  callStartedAt: null,
+  timerInterval: null,
+  statsInterval: null,
+  chatOpen: false,
+  unreadCount: 0,
+  qrGeneratedForRoom: null
+};
+
+function initVoiceInputs() {
+  try {
+    const savedName = localStorage.getItem('screencast_voice_name') || '';
+    const nameInput = document.getElementById('voiceDisplayName');
+    if (nameInput && savedName) nameInput.value = savedName;
+  } catch (e) {}
+
+  renderVoiceRecentRooms();
+  updateVoiceControlButtons();
+}
+
+function getVoiceInitials(name) {
+  const clean = (name || '?').trim();
+  if (!clean) return '?';
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
+function getVoiceAvatarColor(seed) {
+  const str = String(seed || '0');
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash |= 0;
+  }
+  return VOICE_AVATAR_PALETTE[Math.abs(hash) % VOICE_AVATAR_PALETTE.length];
+}
+
+function getVoiceDisplayNameInput() {
+  const input = document.getElementById('voiceDisplayName');
+  const raw = input ? input.value.replace(/\s+/g, ' ').trim().slice(0, 24) : '';
+  try {
+    if (raw) localStorage.setItem('screencast_voice_name', raw);
+  } catch (e) {}
+  return raw;
+}
+
+function sanitizeVoiceCodeInput(el) {
+  if (!el) return;
+  const cleaned = el.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  if (el.value !== cleaned) el.value = cleaned;
+}
+
+async function pasteVoiceRoomCode() {
+  try {
+    const text = await navigator.clipboard.readText();
+    const clean = text.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const input = document.getElementById('voiceRoomCodeInput');
+    if (input && clean) {
+      input.value = clean;
+      setVoiceStatusBanner('Kode ' + clean + ' ditempel. Klik Gabung untuk masuk.', 'idle');
+      showToast('Kode ruang suara ditempel: ' + clean);
+    } else {
+      showToast('Tidak ada kode yang valid di clipboard.');
+    }
+  } catch (err) {
+    showToast('Izinkan akses clipboard atau ketik kode manual.');
+  }
+}
+
+function setVoiceStatusBanner(text, state = 'idle') {
+  const banner = document.getElementById('voiceStatusBanner');
+  if (!banner) return;
+  banner.textContent = text;
+  banner.className = 'room-status-line voice-status-banner state-' + state;
+}
+
+function saveVoiceRecentRoom(roomId) {
+  try {
+    let recent = JSON.parse(localStorage.getItem('screencast_recent_voice') || '[]');
+    recent = recent.filter(r => r !== roomId);
+    recent.unshift(roomId);
+    if (recent.length > 4) recent = recent.slice(0, 4);
+    localStorage.setItem('screencast_recent_voice', JSON.stringify(recent));
+    renderVoiceRecentRooms();
+  } catch (e) {}
+}
+
+function renderVoiceRecentRooms() {
+  const box = document.getElementById('voiceRecentRooms');
+  const list = document.getElementById('voiceRecentRoomsList');
+  if (!box || !list) return;
+
+  try {
+    const recent = JSON.parse(localStorage.getItem('screencast_recent_voice') || '[]');
+    if (recent.length === 0) {
+      box.style.display = 'none';
+      return;
+    }
+    box.style.display = 'block';
+    list.innerHTML = '';
+    recent.forEach(code => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'recent-room-chip';
+      chip.textContent = code;
+      chip.onclick = () => {
+        const input = document.getElementById('voiceRoomCodeInput');
+        if (input) input.value = code;
+        joinVoiceRoomByInput();
+      };
+      list.appendChild(chip);
+    });
+  } catch (e) {}
+}
+
+function getSharedVoiceAudioCtx() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!voiceState.audioCtx || voiceState.audioCtx.state === 'closed') {
+    voiceState.audioCtx = new AudioCtx();
+  }
+  if (voiceState.audioCtx.state === 'suspended') {
+    voiceState.audioCtx.resume().catch(() => {});
+  }
+  return voiceState.audioCtx;
+}
+
+function playVoiceChime(kind) {
+  if (voiceState.deafened && kind === 'peer-join') return;
+  try {
+    const ctx = getSharedVoiceAudioCtx();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    function tone(freq, startOffset, duration, peakGain) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    }
+
+    if (kind === 'join') {
+      tone(523.25, 0, 0.12, 0.055);
+      tone(659.25, 0.09, 0.16, 0.055);
+    } else if (kind === 'leave') {
+      tone(440, 0, 0.12, 0.05);
+      tone(329.63, 0.09, 0.16, 0.045);
+    } else if (kind === 'peer-join') {
+      tone(587.33, 0, 0.1, 0.04);
+      tone(783.99, 0.075, 0.12, 0.04);
+    } else if (kind === 'peer-leave') {
+      tone(493.88, 0, 0.1, 0.035);
+      tone(369.99, 0.075, 0.12, 0.035);
+    } else if (kind === 'mute') {
+      tone(340, 0, 0.07, 0.04);
+    } else if (kind === 'unmute') {
+      tone(520, 0, 0.07, 0.04);
+    } else if (kind === 'deafen') {
+      tone(290, 0, 0.08, 0.04);
+      tone(220, 0.06, 0.09, 0.04);
+    } else if (kind === 'undeafen') {
+      tone(380, 0, 0.08, 0.04);
+      tone(540, 0.06, 0.09, 0.04);
+    }
+  } catch (e) {}
+}
+
+function setVoiceJoinButtonsDisabled(disabled) {
+  const createBtn = document.getElementById('btnCreateVoiceRoom');
+  const joinBtn = document.getElementById('btnJoinVoiceRoom');
+  if (createBtn) createBtn.disabled = disabled;
+  if (joinBtn) joinBtn.disabled = disabled;
+}
+
+async function requestVoiceMicStream(deviceId = '') {
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    return null;
+  }
+
+  const audioConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true
+  };
+  if (deviceId) {
+    audioConstraints.deviceId = { exact: deviceId };
+  }
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+  } catch (err) {
+    if (!deviceId) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (fallbackErr) {
+        console.warn('Akses mikrofon ditolak/tidak tersedia:', fallbackErr);
+        return null;
+      }
+    }
+    console.warn('Gagal membuka perangkat mikrofon terpilih:', err);
+    return null;
+  }
+}
+
+function applyLocalMicTrackState() {
+  if (!voiceState.micStream) return;
+  const shouldTransmit = !voiceState.deafened && !voiceState.muted && (!voiceState.pushToTalk || voiceState.pttHolding);
+  voiceState.micStream.getAudioTracks().forEach(track => {
+    track.enabled = shouldTransmit;
+  });
+}
+
+async function createVoiceRoom() {
+  if (voiceState.joining || voiceState.active) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    setVoiceStatusBanner('Koneksi ke server belum siap. Tunggu beberapa saat lalu coba lagi.', 'error');
+    return;
+  }
+
+  voiceState.joining = true;
+  setVoiceJoinButtonsDisabled(true);
+  setVoiceStatusBanner('Menyiapkan mikrofon dan membuat ruang suara...', 'loading');
+  getSharedVoiceAudioCtx();
+
+  const name = getVoiceDisplayNameInput();
+  const stream = await requestVoiceMicStream(voiceState.micDeviceId);
+  if (stream) {
+    voiceState.micStream = stream;
+    voiceState.hasMicPermission = true;
+    voiceState.muted = voiceState.pushToTalk ? true : false;
+    applyLocalMicTrackState();
+  } else {
+    voiceState.micStream = null;
+    voiceState.hasMicPermission = false;
+    voiceState.muted = true;
+  }
+
+  voiceState.deafened = false;
+  voiceState.preDeafenMuted = voiceState.muted;
+
+  ws.send(JSON.stringify({
+    type: 'create-voice-room',
+    name,
+    muted: voiceState.muted,
+    deafened: voiceState.deafened
+  }));
+}
+
+async function joinVoiceRoomByInput() {
+  if (voiceState.joining || voiceState.active) return;
+  const input = document.getElementById('voiceRoomCodeInput');
+  const code = input ? input.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
+  if (code.length < 4) {
+    setVoiceStatusBanner('Masukkan minimal 4-6 karakter kode ruang suara yang valid.', 'error');
+    if (input) input.focus();
+    return;
+  }
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    setVoiceStatusBanner('Koneksi ke server belum siap. Tunggu beberapa saat lalu coba lagi.', 'error');
+    return;
+  }
+
+  voiceState.joining = true;
+  setVoiceJoinButtonsDisabled(true);
+  setVoiceStatusBanner('Menghubungkan ke ruang suara ' + code + '...', 'loading');
+  getSharedVoiceAudioCtx();
+
+  const name = getVoiceDisplayNameInput();
+  const stream = await requestVoiceMicStream(voiceState.micDeviceId);
+  if (stream) {
+    voiceState.micStream = stream;
+    voiceState.hasMicPermission = true;
+    voiceState.muted = voiceState.pushToTalk ? true : false;
+    applyLocalMicTrackState();
+  } else {
+    voiceState.micStream = null;
+    voiceState.hasMicPermission = false;
+    voiceState.muted = true;
+  }
+
+  voiceState.deafened = false;
+  voiceState.preDeafenMuted = voiceState.muted;
+
+  ws.send(JSON.stringify({
+    type: 'join-voice-room',
+    roomId: code,
+    name,
+    muted: voiceState.muted,
+    deafened: voiceState.deafened
+  }));
+}
+
+function handleVoiceError(data) {
+  voiceState.joining = false;
+  setVoiceJoinButtonsDisabled(false);
+  if (voiceState.micStream && !voiceState.active) {
+    voiceState.micStream.getTracks().forEach(t => t.stop());
+    voiceState.micStream = null;
+    voiceState.hasMicPermission = false;
+  }
+  setVoiceStatusBanner(data.message || 'Gagal masuk ke ruang suara.', 'error');
+  showToast(data.message || 'Gagal masuk ke ruang suara.', 'error');
+}
+
+function upsertVoiceParticipant(raw, existingVolume = null) {
+  const prev = voiceState.participants.get(raw.id);
+  const record = {
+    id: raw.id,
+    name: raw.name || (prev ? prev.name : 'Peserta'),
+    muted: typeof raw.muted === 'boolean' ? raw.muted : (prev ? prev.muted : false),
+    deafened: typeof raw.deafened === 'boolean' ? raw.deafened : (prev ? prev.deafened : false),
+    speaking: prev ? prev.speaking : false,
+    connectionState: raw.id === voiceState.selfId ? 'connected' : (prev ? prev.connectionState : 'connecting'),
+    rttMs: prev ? prev.rttMs : null,
+    volume: existingVolume !== null ? existingVolume : (prev ? prev.volume : 1),
+    joinedAt: raw.joinedAt || (prev ? prev.joinedAt : Date.now())
+  };
+  voiceState.participants.set(raw.id, record);
+  return record;
+}
+
+function handleVoiceRoomJoined(data) {
+  voiceState.joining = false;
+  setVoiceJoinButtonsDisabled(false);
+
+  voiceState.active = true;
+  voiceState.roomId = data.roomId;
+  voiceState.selfId = data.selfId;
+  voiceState.callStartedAt = Date.now();
+  voiceState.unreadCount = 0;
+  voiceState.chatOpen = false;
+  voiceState.qrGeneratedForRoom = null;
+  currentRole = 'voice';
+  activeRoomId = data.roomId;
+
+  voiceState.participants.clear();
+  (data.participants || []).forEach(p => {
+    const rec = upsertVoiceParticipant(p, 1);
+    if (p.id === data.selfId) {
+      voiceState.selfName = rec.name;
+      rec.muted = voiceState.muted;
+      rec.deafened = voiceState.deafened;
+    }
+  });
+
+  saveVoiceRecentRoom(data.roomId);
+  setVoiceStatusBanner('Terhubung ke ruang suara ' + data.roomId, 'active');
+
+  document.body.classList.add('is-voice-active');
+  const joinCard = document.getElementById('voiceJoinCard');
+  const workspace = document.getElementById('voiceActiveWorkspace');
+  if (joinCard) joinCard.style.display = 'none';
+  if (workspace) workspace.style.display = 'grid';
+
+  const codeEl = document.getElementById('voiceRoomCodeDisplay');
+  const waitCodeEl = document.getElementById('voiceWaitingCode');
+  if (codeEl) codeEl.textContent = data.roomId;
+  if (waitCodeEl) waitCodeEl.textContent = data.roomId;
+
+  const listenerBanner = document.getElementById('voiceListenerBanner');
+  if (listenerBanner) {
+    listenerBanner.style.display = voiceState.hasMicPermission ? 'none' : 'flex';
+  }
+
+  const autoplayBanner = document.getElementById('voiceAutoplayBanner');
+  if (autoplayBanner) autoplayBanner.style.display = 'none';
+
+  // Reset chat thread cleanly for new room
+  const chatBox = document.getElementById('voiceChatBox');
+  if (chatBox) {
+    chatBox.innerHTML = '<div class="voice-chat-empty" id="voiceChatEmpty">Belum ada pesan. Kirim pesan singkat untuk semua peserta.</div>';
+  }
+  const chatDrawer = document.getElementById('voiceChatDrawer');
+  if (chatDrawer) chatDrawer.style.display = 'none';
+  updateVoiceUnreadBadge();
+
+  // Render UI
+  renderVoiceMemberList();
+  renderVoiceGrid();
+  updateVoiceControlButtons();
+
+  // Initiate glare-free WebRTC offers to all existing peers
+  voiceState.participants.forEach((_, peerId) => {
+    if (peerId !== voiceState.selfId) {
+      ensureVoicePeerConnection(peerId, true);
+    }
+  });
+
+  if (voiceState.micStream) {
+    startVoiceVad('self', voiceState.micStream, voiceState.selfId);
+  }
+
+  enumerateVoiceMicrophones();
+  startVoiceCallTimer();
+  startVoiceStatsMonitor();
+  playVoiceChime('join');
+
+  if (!voiceState.hasMicPermission) {
+    showToast('Bergabung sebagai pendengar. Izinkan mikrofon kapan saja untuk berbicara.');
+  } else {
+    showToast('Terhubung ke Ruang Suara ' + data.roomId);
+  }
+}
+
+function handleVoicePeerJoined(data) {
+  if (!voiceState.active || !data.peer) return;
+  if (data.peer.id === voiceState.selfId) return;
+
+  upsertVoiceParticipant(data.peer);
+  renderVoiceMemberList();
+  renderVoiceGrid();
+  playVoiceChime('peer-join');
+  showToast((data.peer.name || 'Peserta') + ' bergabung ke ruang suara.');
+}
+
+function handleVoicePeerLeft(data) {
+  if (!voiceState.active || !data.peerId) return;
+  const peer = voiceState.participants.get(data.peerId);
+  const peerName = peer ? peer.name : 'Peserta';
+
+  closeVoicePeer(data.peerId);
+  voiceState.participants.delete(data.peerId);
+
+  renderVoiceMemberList();
+  renderVoiceGrid();
+  playVoiceChime('peer-leave');
+  showToast(peerName + ' keluar dari ruang suara.');
+}
+
+function ensureVoicePeerConnection(peerId, isInitiator) {
+  let pc = voiceState.peerConnections.get(peerId);
+  if (pc) return pc;
+
+  pc = new RTCPeerConnection(rtcConfig);
+  voiceState.peerConnections.set(peerId, pc);
+  if (!voiceState.pendingCandidates.has(peerId)) {
+    voiceState.pendingCandidates.set(peerId, []);
+  }
+
+  // Attach local mic track if available, otherwise add recvonly transceiver so listener can still receive audio
+  const localTrack = voiceState.micStream ? voiceState.micStream.getAudioTracks()[0] : null;
+  if (localTrack) {
+    pc.addTrack(localTrack, voiceState.micStream);
+  } else if (typeof pc.addTransceiver === 'function') {
+    try {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    } catch (e) {}
+  }
+
+  pc.onicecandidate = (event) => {
+    if (event.candidate && ws && ws.readyState === WebSocket.OPEN && voiceState.active) {
+      ws.send(JSON.stringify({
+        type: 'voice-signal',
+        targetPeerId: peerId,
+        signal: { candidate: event.candidate }
+      }));
+    }
+  };
+
+  pc.ontrack = (event) => {
+    if (event.track.kind !== 'audio') return;
+    const stream = event.streams[0] || new MediaStream([event.track]);
+    attachRemoteVoiceAudio(peerId, stream);
+  };
+
+  pc.onconnectionstatechange = () => {
+    const peer = voiceState.participants.get(peerId);
+    if (!peer) return;
+    peer.connectionState = pc.connectionState || 'connecting';
+    updateVoicePeerDomState(peerId);
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    const peer = voiceState.participants.get(peerId);
+    if (!peer) return;
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      peer.connectionState = 'connected';
+    } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+      peer.connectionState = pc.iceConnectionState;
+    }
+    updateVoicePeerDomState(peerId);
+  };
+
+  if (isInitiator) {
+    createAndSendVoiceOffer(peerId, pc);
+  }
+
+  return pc;
+}
+
+async function createAndSendVoiceOffer(peerId, pc) {
+  try {
+    const offer = await pc.createOffer({ offerToReceiveAudio: true });
+    await pc.setLocalDescription(offer);
+    if (ws && ws.readyState === WebSocket.OPEN && voiceState.active) {
+      ws.send(JSON.stringify({
+        type: 'voice-signal',
+        targetPeerId: peerId,
+        signal: { sdp: pc.localDescription }
+      }));
+    }
+  } catch (err) {
+    console.warn('Voice offer failed for', peerId, err);
+  }
+}
+
+async function handleVoiceSignal(data) {
+  if (!voiceState.active || !data.fromPeerId || !data.signal) return;
+  const peerId = data.fromPeerId;
+  const pc = ensureVoicePeerConnection(peerId, false);
+
+  try {
+    if (data.signal.sdp) {
+      await pc.setRemoteDescription(new RTCSessionDescription(data.signal.sdp));
+
+      const queued = voiceState.pendingCandidates.get(peerId) || [];
+      while (queued.length > 0) {
+        const cand = queued.shift();
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } catch (e) {}
+      }
+
+      if (data.signal.sdp.type === 'offer') {
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'voice-signal',
+            targetPeerId: peerId,
+            signal: { sdp: pc.localDescription }
+          }));
+        }
+      }
+    } else if (data.signal.candidate) {
+      if (pc.remoteDescription && pc.remoteDescription.type) {
+        await pc.addIceCandidate(new RTCIceCandidate(data.signal.candidate));
+      } else {
+        const queue = voiceState.pendingCandidates.get(peerId) || [];
+        queue.push(data.signal.candidate);
+        voiceState.pendingCandidates.set(peerId, queue);
+      }
+    }
+  } catch (err) {
+    console.warn('Voice signaling error for', peerId, err);
+  }
+}
+
+function attachRemoteVoiceAudio(peerId, stream) {
+  const sink = document.getElementById('voiceAudioSink');
+  let audioEl = voiceState.audioElements.get(peerId);
+  if (!audioEl) {
+    audioEl = document.createElement('audio');
+    audioEl.autoplay = true;
+    audioEl.playsInline = true;
+    audioEl.setAttribute('data-peer-id', peerId);
+    if (sink) sink.appendChild(audioEl);
+    voiceState.audioElements.set(peerId, audioEl);
+  }
+
+  const peer = voiceState.participants.get(peerId);
+  audioEl.srcObject = stream;
+  audioEl.muted = voiceState.deafened;
+  audioEl.volume = Math.max(0, Math.min(1, (peer ? peer.volume : 1) * voiceState.masterVolume));
+
+  const playPromise = audioEl.play();
+  if (playPromise !== undefined) {
+    playPromise.catch(() => {
+      const banner = document.getElementById('voiceAutoplayBanner');
+      if (banner) banner.style.display = 'block';
+    });
+  }
+
+  startVoiceVad(peerId, stream, peerId);
+}
+
+function unlockVoiceAudioPlayback() {
+  getSharedVoiceAudioCtx();
+  let blocked = false;
+  voiceState.audioElements.forEach((audioEl) => {
+    audioEl.muted = voiceState.deafened;
+    const p = audioEl.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        blocked = true;
+      });
+    }
+  });
+  const banner = document.getElementById('voiceAutoplayBanner');
+  if (banner && !blocked) banner.style.display = 'none';
+}
+
+function closeVoicePeer(peerId) {
+  stopVoiceVad(peerId);
+
+  const pc = voiceState.peerConnections.get(peerId);
+  if (pc) {
+    try { pc.close(); } catch (e) {}
+    voiceState.peerConnections.delete(peerId);
+  }
+
+  voiceState.pendingCandidates.delete(peerId);
+
+  const audioEl = voiceState.audioElements.get(peerId);
+  if (audioEl) {
+    try {
+      audioEl.pause();
+      audioEl.srcObject = null;
+      audioEl.remove();
+    } catch (e) {}
+    voiceState.audioElements.delete(peerId);
+  }
+}
+
+function startVoiceVad(detectorKey, stream, targetPeerId) {
+  stopVoiceVad(detectorKey);
+  if (!stream || !stream.getAudioTracks || stream.getAudioTracks().length === 0) return;
+
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    const sourceNode = audioCtx.createMediaStreamSource(stream);
+    const analyserNode = audioCtx.createAnalyser();
+    analyserNode.fftSize = 256;
+    analyserNode.smoothingTimeConstant = 0.45;
+    sourceNode.connect(analyserNode);
+
+    const dataArray = new Uint8Array(analyserNode.frequencyBinCount);
+    let releaseTimeout = null;
+    let lastSpeaking = false;
+
+    const intervalId = setInterval(() => {
+      const peer = voiceState.participants.get(targetPeerId);
+      if (!peer) return;
+
+      // Never show speaking ring for muted/deafened self
+      if (targetPeerId === voiceState.selfId && (voiceState.muted || voiceState.deafened || (voiceState.pushToTalk && !voiceState.pttHolding))) {
+        if (lastSpeaking) {
+          lastSpeaking = false;
+          peer.speaking = false;
+          voiceState.speaking = false;
+          updateVoicePeerDomState(targetPeerId);
+          sendVoiceStateUpdate(false);
+        }
+        return;
+      }
+
+      analyserNode.getByteFrequencyData(dataArray);
+      let sum = 0;
+      for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+      const avg = sum / dataArray.length;
+
+      if (avg > 14 && !peer.muted && !peer.deafened) {
+        if (releaseTimeout) {
+          clearTimeout(releaseTimeout);
+          releaseTimeout = null;
+        }
+        if (!lastSpeaking) {
+          lastSpeaking = true;
+          peer.speaking = true;
+          updateVoicePeerDomState(targetPeerId);
+          if (targetPeerId === voiceState.selfId) {
+            voiceState.speaking = true;
+            sendVoiceStateUpdate(true);
+          }
+        }
+      } else if (lastSpeaking && !releaseTimeout) {
+        releaseTimeout = setTimeout(() => {
+          lastSpeaking = false;
+          releaseTimeout = null;
+          const curPeer = voiceState.participants.get(targetPeerId);
+          if (curPeer) {
+            curPeer.speaking = false;
+            updateVoicePeerDomState(targetPeerId);
+          }
+          if (targetPeerId === voiceState.selfId) {
+            voiceState.speaking = false;
+            sendVoiceStateUpdate(false);
+          }
+        }, 280);
+      }
+    }, 90);
+
+    voiceState.vadDetectors.set(detectorKey, {
+      audioCtx,
+      sourceNode,
+      analyserNode,
+      intervalId,
+      clearHang: () => { if (releaseTimeout) clearTimeout(releaseTimeout); }
+    });
+  } catch (err) {
+    console.warn('Voice room VAD error:', err);
+  }
+}
+
+function stopVoiceVad(detectorKey) {
+  const det = voiceState.vadDetectors.get(detectorKey);
+  if (!det) return;
+  clearInterval(det.intervalId);
+  if (det.clearHang) det.clearHang();
+  try {
+    det.sourceNode.disconnect();
+    det.audioCtx.close();
+  } catch (e) {}
+  voiceState.vadDetectors.delete(detectorKey);
+}
+
+function stopAllVoiceVad() {
+  for (const key of Array.from(voiceState.vadDetectors.keys())) {
+    stopVoiceVad(key);
+  }
+}
+
+function sendVoiceStateUpdate(speakingOverride) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !voiceState.active) return;
+  const payload = {
+    type: 'voice-state',
+    muted: voiceState.muted,
+    deafened: voiceState.deafened
+  };
+  if (typeof speakingOverride === 'boolean') {
+    payload.speaking = speakingOverride;
+  }
+  ws.send(JSON.stringify(payload));
+}
+
+function handleVoicePeerState(data) {
+  if (!voiceState.active || !data.peerId) return;
+  const peer = voiceState.participants.get(data.peerId);
+  if (!peer) return;
+  if (typeof data.muted === 'boolean') peer.muted = data.muted;
+  if (typeof data.deafened === 'boolean') peer.deafened = data.deafened;
+  if (typeof data.speaking === 'boolean') {
+    peer.speaking = (peer.muted || peer.deafened) ? false : data.speaking;
+  }
+  updateVoicePeerDomState(data.peerId);
+}
+
+function syncSelfParticipantRecord() {
+  const self = voiceState.participants.get(voiceState.selfId);
+  if (!self) return;
+  self.muted = voiceState.muted;
+  self.deafened = voiceState.deafened;
+  if (self.muted || self.deafened) self.speaking = false;
+  updateVoicePeerDomState(voiceState.selfId);
+}
+
+async function retryVoiceMicAccess() {
+  const stream = await requestVoiceMicStream(voiceState.micDeviceId);
+  if (!stream) {
+    showToast('Izin mikrofon masih ditolak atau perangkat tidak ditemukan.', 'error');
+    return;
+  }
+
+  voiceState.micStream = stream;
+  voiceState.hasMicPermission = true;
+  voiceState.muted = voiceState.pushToTalk ? true : false;
+  if (voiceState.deafened) voiceState.deafened = false;
+  applyLocalMicTrackState();
+
+  const newTrack = stream.getAudioTracks()[0];
+  if (newTrack) {
+    for (const [peerId, pc] of voiceState.peerConnections.entries()) {
+      let replaced = false;
+      const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+      for (const t of transceivers) {
+        if (t.sender && t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') {
+          try {
+            t.direction = 'sendrecv';
+            await t.sender.replaceTrack(newTrack);
+            replaced = true;
+            break;
+          } catch (e) {}
+        }
+      }
+      if (!replaced) {
+        pc.addTrack(newTrack, stream);
+      }
+      await createAndSendVoiceOffer(peerId, pc);
+    }
+  }
+
+  const listenerBanner = document.getElementById('voiceListenerBanner');
+  if (listenerBanner) listenerBanner.style.display = 'none';
+
+  startVoiceVad('self', stream, voiceState.selfId);
+  enumerateVoiceMicrophones();
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+  sendVoiceStateUpdate(false);
+  playVoiceChime('unmute');
+  showToast('Mikrofon berhasil diaktifkan.');
+}
+
+function toggleVoiceMute() {
+  if (!voiceState.active) return;
+  if (!voiceState.hasMicPermission || !voiceState.micStream) {
+    retryVoiceMicAccess();
+    return;
+  }
+
+  if (voiceState.pushToTalk && voiceState.muted && !voiceState.deafened) {
+    showToast('Mode Push-to-Talk aktif. Tahan tombol Spasi untuk berbicara.');
+    return;
+  }
+
+  // Discord behavior: unmuting while deafened automatically undeafens too
+  if (voiceState.deafened) {
+    voiceState.deafened = false;
+    voiceState.muted = voiceState.pushToTalk ? true : false;
+    voiceState.preDeafenMuted = voiceState.muted;
+    voiceState.audioElements.forEach(el => {
+      el.muted = false;
+      el.play().catch(() => {});
+    });
+    playVoiceChime('undeafen');
+  } else {
+    voiceState.muted = !voiceState.muted;
+    playVoiceChime(voiceState.muted ? 'mute' : 'unmute');
+  }
+
+  applyLocalMicTrackState();
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+  sendVoiceStateUpdate(false);
+}
+
+function toggleVoiceDeafen() {
+  if (!voiceState.active) return;
+
+  if (!voiceState.deafened) {
+    voiceState.preDeafenMuted = voiceState.muted;
+    playVoiceChime('deafen');
+    voiceState.deafened = true;
+    voiceState.muted = true;
+    voiceState.audioElements.forEach(el => {
+      el.muted = true;
+    });
+  } else {
+    voiceState.deafened = false;
+    voiceState.muted = voiceState.hasMicPermission ? voiceState.preDeafenMuted : true;
+    voiceState.audioElements.forEach(el => {
+      el.muted = false;
+      el.play().catch(() => {});
+    });
+    playVoiceChime('undeafen');
+  }
+
+  applyLocalMicTrackState();
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+  sendVoiceStateUpdate(false);
+}
+
+function toggleVoicePushToTalk(enabled) {
+  voiceState.pushToTalk = !!enabled;
+  voiceState.pttHolding = false;
+
+  const badge = document.getElementById('voicePttBadge');
+  if (badge) badge.style.display = voiceState.pushToTalk ? 'inline-block' : 'none';
+
+  if (voiceState.pushToTalk && !voiceState.deafened) {
+    voiceState.muted = true;
+  }
+  applyLocalMicTrackState();
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+  sendVoiceStateUpdate(false);
+  showToast(voiceState.pushToTalk ? 'Push-to-Talk aktif: tahan Spasi untuk bicara.' : 'Mode deteksi suara otomatis aktif.');
+}
+
+function handleVoicePttDown() {
+  if (!voiceState.hasMicPermission || !voiceState.micStream || voiceState.deafened) return;
+  voiceState.pttHolding = true;
+  voiceState.muted = false;
+  applyLocalMicTrackState();
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+  sendVoiceStateUpdate();
+}
+
+function handleVoicePttUp() {
+  if (!voiceState.pttHolding) return;
+  voiceState.pttHolding = false;
+  voiceState.muted = true;
+  applyLocalMicTrackState();
+  syncSelfParticipantRecord();
+  updateVoiceControlButtons();
+  sendVoiceStateUpdate(false);
+}
+
+function setVoiceMasterVolume(val) {
+  const pct = Math.max(0, Math.min(100, parseInt(val, 10) || 0));
+  voiceState.masterVolume = pct / 100;
+  const label = document.getElementById('voiceMasterVolumeLabel');
+  if (label) label.textContent = pct + '%';
+
+  voiceState.audioElements.forEach((audioEl, peerId) => {
+    const peer = voiceState.participants.get(peerId);
+    audioEl.volume = Math.max(0, Math.min(1, (peer ? peer.volume : 1) * voiceState.masterVolume));
+  });
+}
+
+function setVoicePeerVolume(peerId, val) {
+  const pct = Math.max(0, Math.min(100, parseInt(val, 10) || 0));
+  const peer = voiceState.participants.get(peerId);
+  if (!peer) return;
+  peer.volume = pct / 100;
+
+  const audioEl = voiceState.audioElements.get(peerId);
+  if (audioEl) {
+    audioEl.volume = Math.max(0, Math.min(1, peer.volume * voiceState.masterVolume));
+  }
+
+  const label = document.getElementById('voice-vol-text-' + peerId);
+  if (label) label.textContent = pct + '%';
+}
+
+async function enumerateVoiceMicrophones() {
+  const select = document.getElementById('voiceMicSelect');
+  if (!select || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const audioInputs = devices.filter(d => d.kind === 'audioinput');
+    select.innerHTML = '';
+    if (audioInputs.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'Mikrofon tidak terdeteksi';
+      select.appendChild(opt);
+      return;
+    }
+    audioInputs.forEach((dev, idx) => {
+      const opt = document.createElement('option');
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label || ('Mikrofon ' + (idx + 1));
+      if (dev.deviceId === voiceState.micDeviceId) opt.selected = true;
+      select.appendChild(opt);
+    });
+  } catch (e) {}
+}
+
+async function switchVoiceMicDevice(deviceId) {
+  voiceState.micDeviceId = deviceId;
+  if (!voiceState.active) return;
+
+  const newStream = await requestVoiceMicStream(deviceId);
+  if (!newStream) {
+    showToast('Gagal mengganti perangkat mikrofon.', 'error');
+    return;
+  }
+
+  const newTrack = newStream.getAudioTracks()[0];
+  if (!newTrack) return;
+
+  const oldStream = voiceState.micStream;
+  voiceState.micStream = newStream;
+  voiceState.hasMicPermission = true;
+  applyLocalMicTrackState();
+
+  for (const pc of voiceState.peerConnections.values()) {
+    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
+    if (sender) {
+      try { await sender.replaceTrack(newTrack); } catch (e) {}
+    }
+  }
+
+  if (oldStream) oldStream.getTracks().forEach(t => t.stop());
+  startVoiceVad('self', newStream, voiceState.selfId);
+  showToast('Perangkat mikrofon diperbarui.');
+}
+
+function toggleVoiceSettings(forceState) {
+  const pop = document.getElementById('voiceSettingsPopover');
+  const btn = document.getElementById('btnVoiceSettings');
+  if (!pop || !btn) return;
+  const isOpen = pop.style.display !== 'none';
+  const next = typeof forceState === 'boolean' ? forceState : !isOpen;
+  pop.style.display = next ? 'flex' : 'none';
+  btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  btn.classList.toggle('is-active-panel', next);
+  if (next) enumerateVoiceMicrophones();
+}
+
+function toggleVoiceQrPanel() {
+  const panel = document.getElementById('voiceQrPanel');
+  const btn = document.getElementById('btnToggleVoiceQr');
+  if (!panel || !btn) return;
+  const next = panel.style.display === 'none';
+  panel.style.display = next ? 'block' : 'none';
+  btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+
+  if (next && voiceState.roomId && voiceState.qrGeneratedForRoom !== voiceState.roomId) {
+    const qrBox = document.getElementById('voiceQrcodeBox');
+    if (qrBox && typeof QRCode === 'function') {
+      qrBox.innerHTML = '';
+      new QRCode(qrBox, {
+        text: `${window.location.origin}/?voice=${voiceState.roomId}`,
+        width: 140,
+        height: 140,
+        colorDark: '#0a0e17',
+        colorLight: '#ffffff'
+      });
+      voiceState.qrGeneratedForRoom = voiceState.roomId;
+    }
+  }
+}
+
+function copyVoiceShareLink() {
+  if (!voiceState.roomId) return;
+  const link = `${window.location.origin}/?voice=${voiceState.roomId}`;
+  navigator.clipboard.writeText(link).then(() => {
+    showToast('Tautan ruang suara disalin ke clipboard.');
+  }).catch(() => {
+    showToast('Salin kode manual: ' + voiceState.roomId);
+  });
+}
+
+function toggleVoiceChatDrawer(forceState) {
+  const drawer = document.getElementById('voiceChatDrawer');
+  const topBtn = document.getElementById('btnVoiceChatToggle');
+  const dockBtn = document.getElementById('btnVoiceDockChat');
+  if (!drawer) return;
+
+  const next = typeof forceState === 'boolean' ? forceState : (drawer.style.display === 'none');
+  drawer.style.display = next ? 'flex' : 'none';
+  voiceState.chatOpen = next;
+
+  if (topBtn) {
+    topBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    topBtn.classList.toggle('is-active-panel', next);
+  }
+  if (dockBtn) {
+    dockBtn.setAttribute('aria-pressed', next ? 'true' : 'false');
+    dockBtn.classList.toggle('is-active-panel', next);
+  }
+
+  if (next) {
+    voiceState.unreadCount = 0;
+    updateVoiceUnreadBadge();
+    const input = document.getElementById('voiceChatInput');
+    if (input) setTimeout(() => input.focus(), 50);
+  }
+}
+
+function updateVoiceUnreadBadge() {
+  const badge = document.getElementById('voiceChatUnread');
+  if (!badge) return;
+  if (voiceState.unreadCount > 0) {
+    badge.style.display = 'inline-flex';
+    badge.textContent = voiceState.unreadCount > 9 ? '9+' : String(voiceState.unreadCount);
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+function sendVoiceChat() {
+  if (!voiceState.active || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const input = document.getElementById('voiceChatInput');
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  ws.send(JSON.stringify({ type: 'voice-chat', text }));
+  input.value = '';
+}
+
+function handleVoiceChatMessage(msg) {
+  if (!voiceState.active) return;
+  const box = document.getElementById('voiceChatBox');
+  if (!box) return;
+
+  const empty = document.getElementById('voiceChatEmpty');
+  if (empty) empty.remove();
+
+  const isSelf = msg.senderId === voiceState.selfId;
+  const item = document.createElement('div');
+  item.className = 'chat-msg';
+
+  const header = document.createElement('div');
+  header.className = 'chat-msg-header';
+
+  const badge = document.createElement('span');
+  badge.className = 'sender-badge ' + (isSelf ? 'host' : 'viewer');
+  badge.textContent = isSelf ? (msg.senderName + ' (Anda)') : (msg.senderName || 'Peserta');
+
+  const time = document.createElement('span');
+  time.className = 'chat-time';
+  time.textContent = msg.time || '';
+
+  const text = document.createElement('div');
+  text.className = 'chat-msg-text';
+  text.textContent = msg.text || '';
+
+  header.appendChild(badge);
+  header.appendChild(time);
+  item.appendChild(header);
+  item.appendChild(text);
+  box.appendChild(item);
+  box.scrollTop = box.scrollHeight;
+
+  if (!voiceState.chatOpen && !isSelf) {
+    voiceState.unreadCount += 1;
+    updateVoiceUnreadBadge();
+  }
+}
+
+function updateVoiceControlButtons() {
+  const sidebarMute = document.getElementById('btnVoiceSidebarMute');
+  const sidebarDeafen = document.getElementById('btnVoiceSidebarDeafen');
+  const dockMute = document.getElementById('btnVoiceDockMute');
+  const dockDeafen = document.getElementById('btnVoiceDockDeafen');
+  const dockMuteLabel = document.getElementById('voiceDockMuteLabel');
+  const dockDeafenLabel = document.getElementById('voiceDockDeafenLabel');
+
+  const selfAvatar = document.getElementById('voiceSelfBarAvatar');
+  const selfNameEl = document.getElementById('voiceSelfBarName');
+  const selfStateEl = document.getElementById('voiceSelfBarState');
+
+  if (selfAvatar) {
+    selfAvatar.textContent = getVoiceInitials(voiceState.selfName);
+    selfAvatar.style.background = getVoiceAvatarColor(voiceState.selfId || voiceState.selfName);
+  }
+  if (selfNameEl) selfNameEl.textContent = voiceState.selfName || 'Anda';
+  if (selfStateEl) {
+    if (voiceState.deafened) {
+      selfStateEl.textContent = 'Deafen';
+      selfStateEl.classList.add('is-warn');
+    } else if (!voiceState.hasMicPermission) {
+      selfStateEl.textContent = 'Pendengar';
+      selfStateEl.classList.add('is-warn');
+    } else if (voiceState.muted) {
+      selfStateEl.textContent = voiceState.pushToTalk ? 'PTT Siaga' : 'Mic Mati';
+      selfStateEl.classList.add('is-warn');
+    } else {
+      selfStateEl.textContent = 'Mic Aktif';
+      selfStateEl.classList.remove('is-warn');
+    }
+  }
+
+  const micSvgPath = voiceState.muted ? VOICE_ICONS.micOff : VOICE_ICONS.micOn;
+  const deafenSvgPath = voiceState.deafened ? VOICE_ICONS.headphonesOff : VOICE_ICONS.headphonesOn;
+
+  if (sidebarMute) {
+    sidebarMute.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${micSvgPath}</svg>`;
+    sidebarMute.classList.toggle('is-danger', voiceState.muted);
+    sidebarMute.setAttribute('aria-pressed', voiceState.muted ? 'true' : 'false');
+  }
+  if (sidebarDeafen) {
+    sidebarDeafen.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${deafenSvgPath}</svg>`;
+    sidebarDeafen.classList.toggle('is-danger', voiceState.deafened);
+    sidebarDeafen.setAttribute('aria-pressed', voiceState.deafened ? 'true' : 'false');
+  }
+  if (dockMute) {
+    const svg = dockMute.querySelector('svg');
+    if (svg) svg.innerHTML = micSvgPath;
+    dockMute.classList.toggle('is-danger', voiceState.muted);
+    dockMute.setAttribute('aria-pressed', voiceState.muted ? 'true' : 'false');
+  }
+  if (dockDeafen) {
+    const svg = dockDeafen.querySelector('svg');
+    if (svg) svg.innerHTML = deafenSvgPath;
+    dockDeafen.classList.toggle('is-danger', voiceState.deafened);
+    dockDeafen.setAttribute('aria-pressed', voiceState.deafened ? 'true' : 'false');
+  }
+  if (dockMuteLabel) dockMuteLabel.textContent = voiceState.muted ? 'Bisu' : 'Mikrofon';
+  if (dockDeafenLabel) dockDeafenLabel.textContent = voiceState.deafened ? 'Deafen Aktif' : 'Deafen';
+}
+
+function buildVoiceStatusText(peer) {
+  if (peer.deafened) return 'Deafen';
+  if (peer.muted) return 'Bisu';
+  if (peer.speaking) return 'Bicara';
+  if (peer.id !== voiceState.selfId && peer.connectionState && peer.connectionState !== 'connected') {
+    if (peer.connectionState === 'failed' || peer.connectionState === 'disconnected') return 'Terputus';
+    return 'Menghubungkan...';
+  }
+  return '';
+}
+
+function renderVoiceMemberList() {
+  const list = document.getElementById('voiceMemberList');
+  const countEl = document.getElementById('voiceParticipantCount');
+  if (countEl) countEl.textContent = String(voiceState.participants.size);
+  if (!list) return;
+
+  list.innerHTML = '';
+  voiceState.participants.forEach((peer) => {
+    const isSelf = peer.id === voiceState.selfId;
+    const li = document.createElement('li');
+    li.className = 'voice-member-row' + (peer.speaking ? ' is-speaking' : '');
+    li.id = 'voice-member-' + peer.id;
+
+    const left = document.createElement('div');
+    left.className = 'voice-member-left';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'voice-mini-avatar';
+    avatar.style.background = getVoiceAvatarColor(peer.id);
+    avatar.textContent = getVoiceInitials(peer.name);
+
+    const nameWrap = document.createElement('div');
+    nameWrap.className = 'voice-member-name-wrap';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'voice-member-name';
+    nameEl.textContent = peer.name;
+    if (isSelf) {
+      const tag = document.createElement('span');
+      tag.className = 'voice-member-self-tag';
+      tag.textContent = '(Anda)';
+      nameEl.appendChild(tag);
+    }
+    nameWrap.appendChild(nameEl);
+    left.appendChild(avatar);
+    left.appendChild(nameWrap);
+
+    const icons = document.createElement('div');
+    icons.className = 'voice-member-status-icons';
+    icons.id = 'voice-member-icons-' + peer.id;
+    icons.innerHTML = renderVoiceMemberStatusIconsHtml(peer);
+
+    li.appendChild(left);
+    li.appendChild(icons);
+    list.appendChild(li);
+  });
+}
+
+function renderVoiceMemberStatusIconsHtml(peer) {
+  let html = '';
+  if (peer.deafened) {
+    html += `<span class="voice-status-icon is-deafened" title="Deafen" aria-label="Deafen"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${VOICE_ICONS.headphonesOff}</svg></span>`;
+  } else if (peer.muted) {
+    html += `<span class="voice-status-icon is-muted" title="Mikrofon dibisukan" aria-label="Mikrofon dibisukan"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${VOICE_ICONS.micOff}</svg></span>`;
+  } else if (peer.speaking) {
+    html += `<span class="voice-status-icon is-speaking" title="Sedang berbicara" aria-label="Sedang berbicara"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${VOICE_ICONS.micOn}</svg></span>`;
+  }
+  return html;
+}
+
+function renderVoiceGrid() {
+  const grid = document.getElementById('voiceParticipantGrid');
+  const waitingCard = document.getElementById('voiceWaitingCard');
+  if (!grid) return;
+
+  const count = voiceState.participants.size;
+  grid.setAttribute('data-count', count <= 1 ? '1' : (count === 2 ? '2' : 'many'));
+  if (waitingCard) {
+    waitingCard.style.display = count <= 1 ? 'block' : 'none';
+  }
+
+  grid.innerHTML = '';
+  voiceState.participants.forEach((peer) => {
+    const isSelf = peer.id === voiceState.selfId;
+    const tile = document.createElement('div');
+    tile.className = 'voice-tile' + (peer.speaking ? ' is-speaking' : '') + (peer.muted ? ' is-muted' : '');
+    tile.id = 'voice-tile-' + peer.id;
+
+    // Top-right explicit status flag (icon + text, never color-only)
+    const topRight = document.createElement('div');
+    topRight.className = 'voice-tile-top-right';
+    topRight.id = 'voice-tile-flag-' + peer.id;
+    topRight.innerHTML = renderVoiceTileFlagHtml(peer);
+
+    // Center avatar + speaking waveform
+    const avatarWrap = document.createElement('div');
+    avatarWrap.className = 'voice-avatar-wrap';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'voice-avatar';
+    avatar.style.background = getVoiceAvatarColor(peer.id);
+    avatar.textContent = getVoiceInitials(peer.name);
+
+    const wave = document.createElement('span');
+    wave.className = 'voice-tile-wave';
+    wave.setAttribute('aria-hidden', 'true');
+    wave.innerHTML = '<span class="wave-bar"></span><span class="wave-bar"></span><span class="wave-bar"></span>';
+
+    avatarWrap.appendChild(avatar);
+    avatarWrap.appendChild(wave);
+
+    // Footer: nameplate + optional RTT or per-peer volume slider
+    const footer = document.createElement('div');
+    footer.className = 'voice-tile-footer';
+
+    const nameplate = document.createElement('div');
+    nameplate.className = 'voice-nameplate';
+    const nameText = document.createElement('span');
+    nameText.className = 'voice-nameplate-text';
+    nameText.textContent = isSelf ? (peer.name + ' (Anda)') : peer.name;
+    nameplate.appendChild(nameText);
+    footer.appendChild(nameplate);
+
+    if (isSelf) {
+      const rttLabel = document.createElement('span');
+      rttLabel.className = 'voice-rtt-label';
+      rttLabel.id = 'voice-rtt-' + peer.id;
+      rttLabel.textContent = voiceState.hasMicPermission ? 'Mic siap' : 'Pendengar';
+      footer.appendChild(rttLabel);
+    } else {
+      const volWrap = document.createElement('div');
+      volWrap.className = 'voice-peer-volume';
+
+      const volSlider = document.createElement('input');
+      volSlider.type = 'range';
+      volSlider.min = '0';
+      volSlider.max = '100';
+      volSlider.value = String(Math.round((peer.volume ?? 1) * 100));
+      volSlider.setAttribute('aria-label', 'Volume untuk ' + peer.name);
+      volSlider.oninput = (e) => setVoicePeerVolume(peer.id, e.target.value);
+
+      const volText = document.createElement('span');
+      volText.className = 'voice-peer-vol-text';
+      volText.id = 'voice-vol-text-' + peer.id;
+      volText.textContent = Math.round((peer.volume ?? 1) * 100) + '%';
+
+      volWrap.appendChild(volSlider);
+      volWrap.appendChild(volText);
+      footer.appendChild(volWrap);
+    }
+
+    tile.appendChild(topRight);
+    tile.appendChild(avatarWrap);
+    tile.appendChild(footer);
+    grid.appendChild(tile);
+  });
+}
+
+function renderVoiceTileFlagHtml(peer) {
+  const statusText = buildVoiceStatusText(peer);
+  if (!statusText) return '';
+
+  if (peer.deafened) {
+    return `<span class="voice-tile-flag is-danger"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${VOICE_ICONS.headphonesOff}</svg><span>Deafen</span></span>`;
+  }
+  if (peer.muted) {
+    return `<span class="voice-tile-flag is-danger"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${VOICE_ICONS.micOff}</svg><span>Bisu</span></span>`;
+  }
+  if (peer.speaking) {
+    return `<span class="voice-tile-flag is-speaking"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${VOICE_ICONS.micOn}</svg><span>Bicara</span></span>`;
+  }
+  return `<span class="voice-tile-flag is-connecting"><span>${escapeHtml(statusText)}</span></span>`;
+}
+
+function updateVoicePeerDomState(peerId) {
+  const peer = voiceState.participants.get(peerId);
+  if (!peer) return;
+
+  const memberRow = document.getElementById('voice-member-' + peerId);
+  if (memberRow) {
+    memberRow.classList.toggle('is-speaking', !!peer.speaking);
+  }
+  const memberIcons = document.getElementById('voice-member-icons-' + peerId);
+  if (memberIcons) {
+    memberIcons.innerHTML = renderVoiceMemberStatusIconsHtml(peer);
+  }
+
+  const tile = document.getElementById('voice-tile-' + peerId);
+  if (tile) {
+    tile.classList.toggle('is-speaking', !!peer.speaking);
+    tile.classList.toggle('is-muted', !!peer.muted);
+  }
+  const flag = document.getElementById('voice-tile-flag-' + peerId);
+  if (flag) {
+    flag.innerHTML = renderVoiceTileFlagHtml(peer);
+  }
+
+  if (peerId === voiceState.selfId) {
+    const userBar = document.querySelector('.voice-user-bar');
+    if (userBar) userBar.classList.toggle('is-speaking', !!peer.speaking);
+  }
+}
+
+function startVoiceCallTimer() {
+  if (voiceState.timerInterval) clearInterval(voiceState.timerInterval);
+  const timerEl = document.getElementById('voiceCallTimer');
+  if (timerEl) timerEl.textContent = '00:00';
+
+  voiceState.timerInterval = setInterval(() => {
+    if (!voiceState.active || !voiceState.callStartedAt) return;
+    const elapsed = Math.floor((Date.now() - voiceState.callStartedAt) / 1000);
+    const hrs = Math.floor(elapsed / 3600);
+    const mins = Math.floor((elapsed % 3600) / 60);
+    const secs = elapsed % 60;
+    const pad = n => String(n).padStart(2, '0');
+    if (timerEl) {
+      timerEl.textContent = hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+    }
+  }, 1000);
+}
+
+function startVoiceStatsMonitor() {
+  if (voiceState.statsInterval) clearInterval(voiceState.statsInterval);
+  voiceState.statsInterval = setInterval(async () => {
+    if (!voiceState.active) return;
+    const rttEl = document.getElementById('voice-rtt-' + voiceState.selfId);
+    if (!rttEl) return;
+
+    let bestRtt = null;
+    for (const pc of voiceState.peerConnections.values()) {
+      if (pc.connectionState !== 'connected') continue;
+      try {
+        const stats = await pc.getStats();
+        stats.forEach((report) => {
+          if (report.type === 'candidate-pair' && report.state === 'succeeded' && typeof report.currentRoundTripTime === 'number') {
+            const ms = Math.round(report.currentRoundTripTime * 1000);
+            if (bestRtt === null || ms < bestRtt) bestRtt = ms;
+          }
+        });
+      } catch (e) {}
+    }
+
+    if (bestRtt !== null) {
+      rttEl.textContent = bestRtt + ' ms';
+    } else if (voiceState.peerConnections.size === 0) {
+      rttEl.textContent = voiceState.hasMicPermission ? 'Mic siap' : 'Pendengar';
+    }
+  }, 2500);
+}
+
+function leaveVoiceRoom() {
+  if (!voiceState.active && !voiceState.joining) return;
+
+  playVoiceChime('leave');
+
+  if (ws && ws.readyState === WebSocket.OPEN && voiceState.active) {
+    ws.send(JSON.stringify({ type: 'leave-voice-room' }));
+  }
+
+  if (voiceState.timerInterval) {
+    clearInterval(voiceState.timerInterval);
+    voiceState.timerInterval = null;
+  }
+  if (voiceState.statsInterval) {
+    clearInterval(voiceState.statsInterval);
+    voiceState.statsInterval = null;
+  }
+
+  stopAllVoiceVad();
+
+  for (const peerId of Array.from(voiceState.peerConnections.keys())) {
+    closeVoicePeer(peerId);
+  }
+  voiceState.pendingCandidates.clear();
+  voiceState.participants.clear();
+
+  if (voiceState.micStream) {
+    voiceState.micStream.getTracks().forEach(t => t.stop());
+    voiceState.micStream = null;
+  }
+
+  voiceState.active = false;
+  voiceState.joining = false;
+  voiceState.roomId = null;
+  voiceState.selfId = null;
+  voiceState.hasMicPermission = false;
+  voiceState.muted = false;
+  voiceState.deafened = false;
+  voiceState.preDeafenMuted = false;
+  voiceState.pttHolding = false;
+  voiceState.speaking = false;
+  voiceState.callStartedAt = null;
+  voiceState.chatOpen = false;
+  voiceState.unreadCount = 0;
+  voiceState.qrGeneratedForRoom = null;
+
+  if (currentRole === 'voice') currentRole = null;
+  activeRoomId = null;
+
+  document.body.classList.remove('is-voice-active');
+  const workspace = document.getElementById('voiceActiveWorkspace');
+  const joinCard = document.getElementById('voiceJoinCard');
+  const qrPanel = document.getElementById('voiceQrPanel');
+  const settingsPop = document.getElementById('voiceSettingsPopover');
+  const chatDrawer = document.getElementById('voiceChatDrawer');
+
+  if (workspace) workspace.style.display = 'none';
+  if (joinCard) joinCard.style.display = 'block';
+  if (qrPanel) qrPanel.style.display = 'none';
+  if (settingsPop) settingsPop.style.display = 'none';
+  if (chatDrawer) chatDrawer.style.display = 'none';
+
+  setVoiceJoinButtonsDisabled(false);
+  setVoiceStatusBanner('Anda telah keluar dari ruang suara.', 'idle');
+  updateVoiceControlButtons();
+  showToast('Keluar dari ruang suara.');
 }
