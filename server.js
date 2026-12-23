@@ -24,6 +24,35 @@ app.get('/api/info', (req, res) => {
   });
 });
 
+// WebRTC ICE server config (supports optional TURN credentials via Render env vars)
+app.get('/api/rtc-config', (req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
+  const turnUrlsRaw = (process.env.TURN_URLS || '').trim();
+  const turnUsername = (process.env.TURN_USERNAME || '').trim();
+  const turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+
+  if (turnUrlsRaw) {
+    const urls = turnUrlsRaw.split(',').map(u => u.trim()).filter(Boolean);
+    if (urls.length > 0) {
+      const turnServer = { urls };
+      if (turnUsername) turnServer.username = turnUsername;
+      if (turnCredential) turnServer.credential = turnCredential;
+      iceServers.push(turnServer);
+    }
+  }
+
+  res.json({
+    iceServers,
+    hasTurn: Boolean(turnUrlsRaw)
+  });
+});
+
 // Room state:
 //   Screen room: roomId -> { mode: 'screen', hostWs, viewers: Map<viewerId, viewerWs>, createdAt }
 //   Voice room : roomId -> { mode: 'voice', participants: Map<peerId, { ws, name, muted, deafened, joinedAt }>, createdAt }

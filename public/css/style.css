@@ -3331,6 +3331,62 @@ body.is-voice-active .app-main {
   font-variant-numeric: tabular-nums;
 }
 
+.voice-audio-sink {
+  position: fixed;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.voice-tile-conn-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: -6px;
+}
+
+.voice-conn-chip {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: #161b22;
+  color: var(--text-secondary);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.voice-conn-chip.is-ok {
+  color: #7ee787;
+  background: #13261a;
+  border-color: rgba(63, 185, 80, 0.3);
+}
+
+.voice-conn-chip.is-warn {
+  color: #ffa198;
+  background: #2c1618;
+  border-color: rgba(248, 81, 73, 0.38);
+}
+
+.voice-retry-btn {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: #1a2230;
+  border: 1px solid rgba(88, 166, 255, 0.4);
+  color: #79c0ff;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.voice-retry-btn:hover {
+  background: #243044;
+}
+
 /* Waiting Empty State Card */
 .voice-waiting-card {
   max-width: 440px;
